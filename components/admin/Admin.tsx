@@ -1,8 +1,9 @@
 
-import React, { useContext, useEffect, useMemo, useState } from "react";
+import React, { useContext, useEffect, useMemo, useRef, useState } from "react";
 import { AppContext } from "../../context/AppContext";
 import { Department, Designation } from "../../types";
 import supabaseClient from "../../context/supabaseClient";
+import { AdminProfile, fetchAllAdminProfiles } from "../../context/adminProfilesService";
 import AdminDashboard from "./admin_dashboard";
 import {
   BarChart,
@@ -25,19 +26,15 @@ import {
   LogOut,
 } from "lucide-react";
 
-type ProfileRow = {
-  id: string;
-  user_id: string;
-  name: string;
-  department?: string | null;
-  designation?: string | null;
-  manager_name?: string | null;
-  score?: number | null;
-};
+type ProfileRow = AdminProfile;
 
 const Admin: React.FC = () => {
   const { currentUser, logout } = useContext(AppContext);
   const [profiles, setProfiles] = useState<ProfileRow[]>([]);
+  const [profilesLoading, setProfilesLoading] = useState(true);
+  const [profilesError, setProfilesError] = useState<string | null>(null);
+  const [exportingRegistrations, setExportingRegistrations] = useState(false);
+  const profilesRequest = useRef<Promise<ProfileRow[] | null> | null>(null);
 
   // Helper: check whether a given user id (or profile id) is present in loaded profiles
   // and therefore has role === 'user' (we only load profiles with role='user').
@@ -158,78 +155,24 @@ const Admin: React.FC = () => {
   // console.log("View:", selectedView, "Analytics:", selectedAnalytics);
 
   // Profiles
-  const fetchProfiles = async () => {
-    try {
-      // 1. Try to fetch via RPC get_admin_profiles (joins profiles with employee_registry)
-      const { data: rpcData, error: rpcErr } = await (supabaseClient as any).rpc(
-        "get_admin_profiles",
-        { p_limit: 5000, p_offset: 0 }
-      );
-
-      if (!rpcErr && Array.isArray(rpcData) && rpcData.length > 0) {
-        setProfiles(
-          rpcData.map((d: any) => ({
-            id: d.id,
-            user_id: d.user_id,
-            name: d.name,
-            department: d.department,
-            designation: d.designation,
-            manager_name: d.manager_name || "N/A",
-            score: d.score,
-          }))
-        );
-        return;
-      }
-
-      // 2. Fallback: Paginated fetch from profiles table directly
-      const pageSize = 1000;
-      let from = 0;
-      let allRows: any[] = [];
-      while (true) {
-        const to = from + pageSize - 1;
-        let { data, error } = await supabaseClient
-          .from("profiles")
-          .select("id, user_id, name, department, designation, manager_name, score, role")
-          .eq("role", "user")
-          .range(from, to);
-
-        if (error) {
-          // If manager_name column does not exist on profiles table yet, query without it
-          const res = await supabaseClient
-            .from("profiles")
-            .select("id, user_id, name, department, designation, score, role")
-            .eq("role", "user")
-            .range(from, to);
-          data = res.data;
-          error = res.error;
-        }
-
-        if (error) {
-          console.error("Error fetching profiles (paged):", error.message || error);
-          break;
-        }
-        const rows = (data || []) as any[];
-        allRows = allRows.concat(rows);
-        if (rows.length < pageSize) {
-          // last page
-          break;
-        }
-        from += pageSize;
-      }
-
-      // normalize to ProfileRow shape
-      setProfiles((allRows || []).map((d) => ({
-        id: d.id,
-        user_id: d.user_id,
-        name: d.name,
-        department: d.department,
-        designation: d.designation,
-        manager_name: d.manager_name || "N/A",
-        score: d.score,
-      })) as ProfileRow[]);
-    } catch (e) {
-      console.error("Unexpected error in fetchProfiles", e);
-    }
+  const fetchProfiles = (): Promise<ProfileRow[] | null> => {
+    if (profilesRequest.current) return profilesRequest.current;
+    setProfilesLoading(true);
+    setProfilesError(null);
+    profilesRequest.current = fetchAllAdminProfiles(supabaseClient)
+      .then((rows) => {
+        setProfiles(rows);
+        return rows;
+      })
+      .catch(() => {
+        setProfilesError("All registrations could not be loaded. Please try again.");
+        return null;
+      })
+      .finally(() => {
+        setProfilesLoading(false);
+        profilesRequest.current = null;
+      });
+    return profilesRequest.current;
   };
 
   useEffect(() => {
@@ -990,6 +933,27 @@ const Admin: React.FC = () => {
       URL.revokeObjectURL(url);
     } catch (e) {
       console.error("exportToCSV error", e);
+    }
+  };
+
+  const exportRegistrations = async () => {
+    setExportingRegistrations(true);
+    try {
+      const allProfiles = await fetchProfiles();
+      if (!allProfiles) return;
+      const rows = allProfiles.slice()
+        .sort((a, b) => (b.score || 0) - (a.score || 0))
+        .map((u) => ({
+          user_id: u.user_id,
+          name: u.name,
+          department: u.department || "Unknown",
+          designation: u.designation || "Unknown",
+          manager: u.manager_name || "N/A",
+          score: u.score,
+        }));
+      exportToCSV(rows, "registered_users.csv");
+    } finally {
+      setExportingRegistrations(false);
     }
   };
 
@@ -2548,13 +2512,21 @@ const Admin: React.FC = () => {
                     <div className="text-sm text-gray-600">
                       Showing{" "}
                       <span className="font-medium">
-                        {displayedProfiles.length}
+                        {profilesLoading ? "Loading..." : displayedProfiles.length}
                       </span>{" "}
                       of <span className="font-medium">{profiles.length}</span>{" "}
                       registered
                     </div>
                   </div>
 
+                  {profilesError && (
+                    <div role="alert" className="mb-4 text-sm text-red-700">
+                      {profilesError}{" "}
+                      <button onClick={() => fetchProfiles()} disabled={profilesLoading} className="underline">
+                        Retry
+                      </button>
+                    </div>
+                  )}
                   <div className="mb-4 flex items-center justify-between gap-4">
                     <div className="flex items-center gap-3">
                       <label className="text-sm font-medium text-gray-700">
@@ -2593,19 +2565,12 @@ const Admin: React.FC = () => {
                     <div className="ml-auto">
                       <button
                         onClick={() => {
-                          const rows = displayedProfiles.map((u) => ({
-                            user_id: u.user_id,
-                            name: u.name,
-                            department: u.department || "Unknown",
-                            designation: u.designation || "Unknown",
-                            manager: u.manager_name || "N/A",
-                            score: u.score,
-                          }));
-                          exportToCSV(rows, "registered_users.csv");
+                          void exportRegistrations();
                         }}
-                        className="px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition-colors text-sm font-medium"
+                        disabled={profilesLoading || exportingRegistrations}
+                        className="px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition-colors text-sm font-medium disabled:opacity-50 disabled:cursor-not-allowed"
                       >
-                        Export CSV
+                        {exportingRegistrations ? "Exporting..." : "Export all CSV"}
                       </button>
                     </div>
                   </div>
